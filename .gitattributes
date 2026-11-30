@@ -3,3 +3,4 @@
 *.mp4 binary
 *.feats binary
 *.npz binary
+*.txt text eol=lf

@@ -2,9 +2,11 @@
 //   bear_cli train  train.feats text.json head.json [lam epochs lr]
 //   bear_cli detect weights.bin head.json image... [--views] [--feat]
 //   bear_cli frames weights.bin head.json dir step out.json   コマ（dir/0001.jpg…）を step 枚おきに全 view 判定して保存
+//   bear_cli text   text_weights.bin merges.txt entities.txt text_src.json text.json   言葉のベクトル（tools/make_text.py と同じ）
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #include "bear.hpp"
+#include "clipvit_text.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -92,6 +94,20 @@ int main(int argc, char** argv) {
             }
             o += "]}";
             spit(argv[6], o); std::printf("%d frames -> %s\n", nout, argv[6]);
+        } else if (cmd == "text" && argc == 7) {
+            std::string tb = slurp(argv[2]); clipvit::Weights tw; tw.load((const uint8_t*)tb.data(), tb.size());
+            clipvit::TextTokenizer tk; tk.load(slurp(argv[3]), slurp(argv[4]));
+            clipvit::Json src = clipvit::Json::parse(slurp(argv[5]));
+            std::string o = "{\"model\":\"openai CLIP ViT-B/32 (quickgelu)\",\"alarm\":\"" + src["alarm"].str + "\",\"logit_scale\":100.0,\"classes\":[";
+            size_t k = 0;
+            for (auto& c : src["classes"].arr) {
+                std::vector<std::string> ps; for (auto& p : c.arr[1].arr) ps.push_back(p.str);
+                auto e = clipvit::embed(tw, tk, ps);
+                o += (k++ ? ",{" : "{") + std::string("\"name\":\"") + c.arr[0].str + "\",\"emb\":[";
+                char b[32]; for (size_t i = 0; i < e.size(); i++) { std::snprintf(b, sizeof b, "%.7f", e[i]); o += (i ? "," : "") + std::string(b); }
+                o += "]}";
+            }
+            spit(argv[6], o + "]}"); std::printf("%zu classes -> %s\n", k, argv[6]);
         } else { std::fprintf(stderr, "bad arguments\n"); return 1; }
     } catch (std::exception& e) { std::fprintf(stderr, "error: %s\n", e.what()); return 1; }
     return 0;

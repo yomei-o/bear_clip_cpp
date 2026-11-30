@@ -18,7 +18,7 @@
    - **学習した層**: タイルごとの「熊／熊以外」の線形 softmax（`model/head.json` の `mean` と `W`）
 3. 2 つの平均が 0.7 以上のタイルがあれば警報。枠はそのタイル
 
-CLIP のエンジン（`cpp/clipvit.hpp`, `python/clipvit.py`）は [oshare_cpp](https://github.com/yomei-o/oshare_cpp) と同じものです（torch と画素単位で一致）。
+CLIP のエンジン（`cpp/clipvit.hpp`, `python/clipvit.py`）とテキスト側（`cpp/clipvit_text.hpp`, `python/clipvit_text.py`）は [oshare_cpp](https://github.com/yomei-o/oshare_cpp) と同じものです（torch と一致を確認済み）。テキスト側の重み `clip_text_int8.bin` は oshare_cpp の `model/` にあります。
 
 ## 結果
 
@@ -67,6 +67,7 @@ CLIP のエンジン（`cpp/clipvit.hpp`, `python/clipvit.py`）は [oshare_cpp]
 | 何を | 結果 | 道具 |
 |---|---|---|
 | 学習（同じ学習データ 89,448 タイル、3000 回） | 重みの差 1.3e-15、平均ベクトルは完全一致 | `bear_cli train` / `python/bear.py train` |
+| 言葉のベクトル（10 種類） | C++・Python・torch 製で cos 1.00000000（テキスト側の重みは f32） | `bear_cli text` / `python/bear.py text` |
 | 推論（同じ画素の 2 枚 × 27 タイル） | 特徴の cos ≥ 0.99999994、点数の差 ≤ 5.3e-6 | `tools/parity.py` |
 
 ## 使い方
@@ -96,7 +97,9 @@ python python/bear.py train  train.feats model/text.json head.json
 ```sh
 BEAR_SCALES=0.667,0.4 python tools/clip_bear.py val.json ViT-B-32-quickgelu openai <dataset2/val/images>   # タイルごとの特徴（open_clip、GPU）
 python tools/export_train.py val.json <dataset2/val/labels> train.feats                                    # 熊の枠からタイルの正解を作る
-python tools/make_text.py model/text_src.json model/text.json                                              # 言葉のベクトル
+python tools/make_text.py model/text_src.json model/text.json                                              # 言葉のベクトル（torch）
+bear_cli text clip_text_int8.bin model/clip_merges.txt model/html5_entities.txt model/text_src.json model/text.json   # 同じものを C++ で
+python python/bear.py text clip_text_int8.bin model/clip_merges.txt model/text_src.json model/text.json             # numpy で
 ```
 
 ## ライセンス

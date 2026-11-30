@@ -1,6 +1,7 @@
 """bear: CLIP（clipvit.py）で写真の中の熊を探す（C++ 版 cpp/bear.hpp と同じ計算）。
   python bear.py train  train.feats text.json head.json [lam epochs lr]
   python bear.py detect weights.bin head.json image... [--views] [--feat]
+  python bear.py text   text_weights.bin merges.txt text_src.json text.json   言葉のベクトル（numpy だけ）
 """
 import sys, os, json, struct, math, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -91,5 +92,11 @@ if __name__ == "__main__":
             print("%s\tbear=%s score=%.4f (zs=%.4f probe=%.4f) box=%s" % (fn, "YES" if sc[k][2] >= m["threshold"] else "no", sc[k][2], sc[k][0], sc[k][1], vs[k]))
             if "--views" in a:
                 for b, s in zip(vs, sc): print("  %s %.4f %.4f %.4f" % (b, *s))
+    elif a and a[0] == "text" and len(a) == 5:
+        import clipvit_text
+        tw = clipvit.load_weights(a[1]); tk = clipvit_text.Tokenizer(a[2]); src = json.load(open(a[3], encoding="utf-8"))
+        out = {"model": "openai CLIP ViT-B/32 (quickgelu)", "alarm": src["alarm"], "logit_scale": 100.0,
+               "classes": [{"name": n, "emb": [round(float(v), 7) for v in clipvit_text.embed(tw, tk, ps)]} for n, ps in src["classes"]]}
+        json.dump(out, open(a[4], "w", encoding="utf-8"), ensure_ascii=False); print(len(out["classes"]), "classes ->", a[4])
     else:
         print(__doc__); sys.exit(1)
