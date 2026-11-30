@@ -1,4 +1,5 @@
-// clipvit.hpp — CLIP ViT-B/32（OpenAI, QuickGELU）の画像側。依存なしのヘッダオンリー。
+// clipvit.hpp — CLIP ViT-B/32（OpenAI, QuickGELU）と SigLIP 2 ViT-B/32-256 の画像側。依存なしのヘッダオンリー。
+// どちらのモデルかは重みの名前で見分ける（SigLIP 2 は pos_embed がある）。
 // oshare_cpp の oshare.hpp から取り出した共通部分。python/clipvit.py と同じ計算をする
 // （前処理は PIL の bicubic と整数演算まで同じ）。
 #pragma once
@@ -135,11 +136,14 @@ inline Image pil_bicubic(const Image& s, int w, int h) {
     return r;
 }
 
-inline Image pad_square(const Image& s) {
+static const float SIG_MEAN[3] = {0.5f, 0.5f, 0.5f};
+static const float SIG_STD[3] = {0.5f, 0.5f, 0.5f};
+
+inline Image pad_square(const Image& s, const float* mean = MEAN) {
     int n = std::max(s.w, s.h);
     Image d; d.w = d.h = n; d.px.resize((size_t)n * n * 3);
     uint8_t fill[3];
-    for (int c = 0; c < 3; c++) fill[c] = (uint8_t)std::nearbyint(MEAN[c] * 255.0f);
+    for (int c = 0; c < 3; c++) fill[c] = (uint8_t)std::nearbyint(mean[c] * 255.0f);
     for (size_t i = 0; i < (size_t)n * n; i++) for (int c = 0; c < 3; c++) d.px[i * 3 + c] = fill[c];
     int oy = (n - s.h) / 2, ox = (n - s.w) / 2;
     for (int y = 0; y < s.h; y++) std::memcpy(&d.px[((size_t)(y + oy) * n + ox) * 3], &s.px[(size_t)y * s.w * 3], (size_t)s.w * 3);
@@ -147,8 +151,8 @@ inline Image pad_square(const Image& s) {
 }
 
 // 戻り値: (3,224,224) の float。pad=true なら先に正方形へ余白を足す
-inline std::vector<float> preprocess(const Image& src, bool pad = true, int size = 224) {
-    Image im = pad ? pad_square(src) : src;
+inline std::vector<float> preprocess(const Image& src, bool pad = true, int size = 224, const float* mean = MEAN, const float* std_ = STD) {
+    Image im = pad ? pad_square(src, mean) : src;
     int nw, nh;
     if (im.w <= im.h) { nw = size; nh = (int)((double)size * im.h / im.w); }
     else { nh = size; nw = (int)((double)size * im.w / im.h); }
@@ -159,7 +163,7 @@ inline std::vector<float> preprocess(const Image& src, bool pad = true, int size
         for (int y = 0; y < size; y++)
             for (int xx = 0; xx < size; xx++) {
                 float v = r.px[((size_t)(y + top) * nw + xx + left) * 3 + c] / 255.0f;
-                x[((size_t)c * size + y) * size + xx] = (v - MEAN[c]) / STD[c];
+                x[((size_t)c * size + y) * size + xx] = (v - mean[c]) / std_[c];
             }
     return x;
 }
@@ -191,18 +195,94 @@ inline void linear_(const float* X, int N, int in, const Tensor& W, const Tensor
     }
 }
 
-inline void layernorm_(float* x, int N, int D, const Tensor& g, const Tensor& b, float* y) {
+inline void layernorm_(float* x, int N, int D, const Tensor& g, const Tensor& b, float* y, double eps = 1e-5) {
     for (int t = 0; t < N; t++) {
         const float* r = x + (size_t)t * D; float* o = y + (size_t)t * D;
         double m = 0; for (int i = 0; i < D; i++) m += r[i]; m /= D;
         double v = 0; for (int i = 0; i < D; i++) { double d = r[i] - m; v += d * d; } v /= D;
-        float inv = (float)(1.0 / std::sqrt(v + 1e-5));
+        float inv = (float)(1.0 / std::sqrt(v + eps));
         for (int i = 0; i < D; i++) o[i] = (float)(r[i] - m) * inv * g.f[i] + b.f[i];
     }
 }
 
-// x: preprocess の出力 → 正規化前の 512 次元
+// ------------------------------------------------------------------ SigLIP 2
+inline bool is_siglip(const Weights& w) { return w.t.count("pos_embed") > 0; }
+
+// モデルに合わせた前処理（CLIP: 224・CLIP の平均、SigLIP 2: 256・平均 0.5）
+inline std::vector<float> preprocess_for(const Weights& w, const Image& src, bool pad = true) {
+    return is_siglip(w) ? preprocess(src, pad, 256, SIG_MEAN, SIG_STD) : preprocess(src, pad, 224, MEAN, STD);
+}
+
+// 多頭注意: Q (M 行, 行の間隔 qs)、K・V (N 行, 間隔 kvs) → O (M, D)
+inline void attn_(const float* Q, int M, int qs, const float* K, const float* V, int N, int kvs, int D, int H, float* O) {
+    const int HD = D / H; const float s = 1.0f / std::sqrt((float)HD);
+    std::vector<float> sc(N);
+    for (int hh = 0; hh < H; hh++)
+        for (int i = 0; i < M; i++) {
+            const float* q = Q + (size_t)i * qs + hh * HD;
+            float mx = -1e30f;
+            for (int j = 0; j < N; j++) {
+                const float* k = K + (size_t)j * kvs + hh * HD;
+                float a = 0; for (int d = 0; d < HD; d++) a += q[d] * k[d];
+                sc[j] = a * s; mx = std::max(mx, sc[j]);
+            }
+            float sum = 0; for (int j = 0; j < N; j++) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+            float* o = O + (size_t)i * D + hh * HD;
+            for (int d = 0; d < HD; d++) o[d] = 0;
+            for (int j = 0; j < N; j++) {
+                const float* v = V + (size_t)j * kvs + hh * HD;
+                float a = sc[j] / sum;
+                for (int d = 0; d < HD; d++) o[d] += a * v[d];
+            }
+        }
+}
+
+inline float gelu_tanh_(float x) { return 0.5f * x * (1.0f + std::tanh(0.7978845608028654f * (x + 0.044715f * x * x * x))); }
+
+// SigLIP 2 ViT-B/32-256: x (3,256,256) → 正規化前の 768 次元（timm の VisionTransformer＋注意プーリングと同じ）
+inline std::vector<float> encode_siglip(const Weights& w, const std::vector<float>& x) {
+    const int P = 32, S = 256, G = S / P, D = 768, H = 12, N = G * G, K = 3 * P * P;
+    const double E = 1e-6;
+    std::vector<float> patches((size_t)N * K);
+    for (int gy = 0; gy < G; gy++) for (int gx = 0; gx < G; gx++)
+        for (int c = 0; c < 3; c++) for (int ky = 0; ky < P; ky++) for (int kx = 0; kx < P; kx++)
+            patches[(size_t)(gy * G + gx) * K + (c * P + ky) * P + kx] = x[((size_t)c * S + gy * P + ky) * S + gx * P + kx];
+    std::vector<float> t((size_t)N * D), h((size_t)N * D), qkv((size_t)N * 3 * D), att((size_t)N * D), tmp((size_t)N * D), mlp((size_t)N * 4 * D);
+    linear_(patches.data(), N, K, w.at("patch_embed.proj.weight"), &w.at("patch_embed.proj.bias"), t.data());
+    const auto& pe = w.at("pos_embed").f;
+    for (size_t i = 0; i < t.size(); i++) t[i] += pe[i];
+    for (int L = 0; L < 12; L++) {
+        std::string p = "blocks." + std::to_string(L) + ".";
+        layernorm_(t.data(), N, D, w.at(p + "norm1.weight"), w.at(p + "norm1.bias"), h.data(), E);
+        linear_(h.data(), N, D, w.at(p + "attn.qkv.weight"), &w.at(p + "attn.qkv.bias"), qkv.data());
+        attn_(qkv.data(), N, 3 * D, qkv.data() + D, qkv.data() + 2 * D, N, 3 * D, D, H, att.data());
+        linear_(att.data(), N, D, w.at(p + "attn.proj.weight"), &w.at(p + "attn.proj.bias"), tmp.data());
+        for (size_t i = 0; i < t.size(); i++) t[i] += tmp[i];
+        layernorm_(t.data(), N, D, w.at(p + "norm2.weight"), w.at(p + "norm2.bias"), h.data(), E);
+        linear_(h.data(), N, D, w.at(p + "mlp.fc1.weight"), &w.at(p + "mlp.fc1.bias"), mlp.data());
+        for (auto& v : mlp) v = gelu_tanh_(v);
+        linear_(mlp.data(), N, 4 * D, w.at(p + "mlp.fc2.weight"), &w.at(p + "mlp.fc2.bias"), tmp.data());
+        for (size_t i = 0; i < t.size(); i++) t[i] += tmp[i];
+    }
+    layernorm_(t.data(), N, D, w.at("norm.weight"), w.at("norm.bias"), t.data(), E);
+    // 注意プーリング（MAP）: 学習済みの 1 個の問い合わせ（latent）で全パッチを見る
+    const std::string a = "attn_pool.";
+    std::vector<float> q(D), kv((size_t)N * 2 * D), o(D), o2(D), hn(D), m1(4 * D);
+    linear_(w.at(a + "latent").f.data(), 1, D, w.at(a + "q.weight"), &w.at(a + "q.bias"), q.data());
+    linear_(t.data(), N, D, w.at(a + "kv.weight"), &w.at(a + "kv.bias"), kv.data());
+    attn_(q.data(), 1, D, kv.data(), kv.data() + D, N, 2 * D, D, H, o.data());
+    linear_(o.data(), 1, D, w.at(a + "proj.weight"), &w.at(a + "proj.bias"), o2.data());
+    layernorm_(o2.data(), 1, D, w.at(a + "norm.weight"), w.at(a + "norm.bias"), hn.data(), E);
+    linear_(hn.data(), 1, D, w.at(a + "mlp.fc1.weight"), &w.at(a + "mlp.fc1.bias"), m1.data());
+    for (auto& v : m1) v = gelu_tanh_(v);
+    linear_(m1.data(), 1, 4 * D, w.at(a + "mlp.fc2.weight"), &w.at(a + "mlp.fc2.bias"), o.data());
+    for (int i = 0; i < D; i++) o2[i] += o[i];
+    return o2;
+}
+
+// x: preprocess の出力 → 正規化前の特徴（CLIP は 512 次元、SigLIP 2 は 768 次元）
 inline std::vector<float> encode_image(const Weights& w, const std::vector<float>& x) {
+    if (is_siglip(w)) return encode_siglip(w, x);
     const int P = 32, G = 7, D = 768, H = 12, HD = 64, N = G * G + 1, K = 3 * P * P;
     // パッチ化: (G*G, 3*32*32)、並びは conv1.weight の (c, ky, kx)
     std::vector<float> patches((size_t)G * G * K);

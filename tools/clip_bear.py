@@ -1,5 +1,6 @@
 # CLIP のゼロショットで「熊がいるか」を出す実験。画面全体＋タイルで見て、熊の確率を view ごとに保存する。
 # usage: python clip_bear.py out.json model pretrained imgdir_or_list...
+#   model は ViT-B-32-quickgelu openai（CLIP）か ViT-B-32-SigLIP2-256 webli（SigLIP 2）
 #   入力はフォルダ（*.jpg / *.png を全部）か、YOLO 形式の images フォルダ（labels が隣にあれば正解も入れる）
 import sys, os, json, glob, numpy as np, torch, open_clip
 from PIL import Image
@@ -33,10 +34,11 @@ def views(im):
                 out.append(("s%.2f_%d_%d" % (sc, j, i), (x, y, x + s, y + s)))
     return out
 
-def pad(im):
-    w, h = im.size; n = max(w, h); o = Image.new("RGB", (n, n), (123, 117, 104)); o.paste(im, ((n - w) // 2, (n - h) // 2)); return o
-
 out, mn, pre = sys.argv[1], sys.argv[2], sys.argv[3]
+FILL = (128, 128, 128) if "SigLIP" in mn else (123, 117, 104)   # 余白はモデルの平均色（SigLIP 2 は 0.5）
+def pad(im):
+    w, h = im.size; n = max(w, h); o = Image.new("RGB", (n, n), FILL); o.paste(im, ((n - w) // 2, (n - h) // 2)); return o
+
 items = []
 for src in sys.argv[4:]:
     files = sorted(glob.glob(os.path.join(src, "*.jpg")) + glob.glob(os.path.join(src, "*.png")))

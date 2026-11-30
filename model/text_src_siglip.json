@@ -1,0 +1,87 @@
+{
+ "note": "SigLIP 2 用。言葉は 10 種類（softmax 用、参考）。警報は bear の言葉（英語 4 ＋ 日本語 4）だけとのシグモイド σ(scale·cos+bias) と層の点数を、σ(weight·logit(言葉)+logit(層)) で組み合わせる。scale と bias は SigLIP 2 が学習した値。weight と threshold は tools/logit_combos.py で決めた（町の画像の誤報 3%）",
+ "alarm": "bear",
+ "classes": [
+  [
+   "bear",
+   [
+    "a photo of a bear",
+    "a photo of a black bear walking",
+    "a security camera image of a bear",
+    "a night vision image of a bear",
+    "クマの写真",
+    "防犯カメラに映ったクマ",
+    "住宅街を歩くツキノワグマ",
+    "夜の暗視カメラに映ったクマ"
+   ]
+  ],
+  [
+   "car",
+   [
+    "a photo of a car",
+    "a photo of a parked car at night",
+    "a security camera image of a car"
+   ]
+  ],
+  [
+   "person",
+   [
+    "a photo of a person",
+    "a security camera image of a person walking"
+   ]
+  ],
+  [
+   "dog",
+   [
+    "a photo of a dog",
+    "a security camera image of a dog"
+   ]
+  ],
+  [
+   "cat",
+   [
+    "a photo of a cat"
+   ]
+  ],
+  [
+   "deer",
+   [
+    "a photo of a deer"
+   ]
+  ],
+  [
+   "boar",
+   [
+    "a photo of a wild boar"
+   ]
+  ],
+  [
+   "raccoon",
+   [
+    "a photo of a raccoon"
+   ]
+  ],
+  [
+   "bird",
+   [
+    "a photo of a bird"
+   ]
+  ],
+  [
+   "empty",
+   [
+    "a security camera image of an empty driveway at night",
+    "a photo of an empty room",
+    "a photo of an empty street",
+    "a photo of a forest with no animals",
+    "a photo of grass and trees"
+   ]
+  ]
+ ],
+ "sigmoid": {
+  "scale": 111.83257293701172,
+  "bias": -16.766876220703125,
+  "weight": 0.25
+ },
+ "threshold": 0.633
+}

@@ -2,11 +2,13 @@
 //   bear_cli train  train.feats text.json head.json [lam epochs lr]
 //   bear_cli detect weights.bin head.json image... [--views] [--feat]
 //   bear_cli frames weights.bin head.json dir step out.json   コマ（dir/0001.jpg…）を step 枚おきに全 view 判定して保存
-//   bear_cli text   text_weights.bin merges.txt entities.txt text_src.json text.json   言葉のベクトル（tools/make_text.py と同じ）
+//   bear_cli text   text_weights.bin merges.txt|tokenizer.json entities.txt text_src.json text.json   言葉のベクトル（tools/make_text.py と同じ）
+//                   3 つ目が .json なら SigLIP 2（text_src の "sigmoid" と "threshold" をそのまま text.json に写す）
+//   重みが CLIP か SigLIP 2 かは、重みの名前で見分ける
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #include "bear.hpp"
-#include "clipvit_text.hpp"
+#include "siglip_text.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -57,7 +59,7 @@ int main(int argc, char** argv) {
                 auto vs = bear::views(im.w, im.h, m.scales);
                 if (feat) {
                     for (auto& b : vs) {
-                        auto f = clipvit::encode_image(w, clipvit::preprocess(bear::crop(im, b), true));
+                        auto f = clipvit::encode_image(w, clipvit::preprocess_for(w, bear::crop(im, b), true));
                         for (size_t k = 0; k < f.size(); k++) std::printf(k ? " %.6f" : "%.6f", f[k]);
                         std::printf("\n");
                     }
@@ -96,13 +98,24 @@ int main(int argc, char** argv) {
             spit(argv[6], o); std::printf("%d frames -> %s\n", nout, argv[6]);
         } else if (cmd == "text" && argc == 7) {
             std::string tb = slurp(argv[2]); clipvit::Weights tw; tw.load((const uint8_t*)tb.data(), tb.size());
-            clipvit::TextTokenizer tk; tk.load(slurp(argv[3]), slurp(argv[4]));
+            std::string tkf = argv[3]; const bool sig = tkf.size() > 5 && tkf.substr(tkf.size() - 5) == ".json";
+            clipvit::TextTokenizer tk; clipvit::SigTokenizer stk;
+            if (sig) stk.load(slurp(tkf), slurp(argv[4])); else tk.load(slurp(tkf), slurp(argv[4]));
             clipvit::Json src = clipvit::Json::parse(slurp(argv[5]));
-            std::string o = "{\"model\":\"openai CLIP ViT-B/32 (quickgelu)\",\"alarm\":\"" + src["alarm"].str + "\",\"logit_scale\":100.0,\"classes\":[";
+            char nb[64];
+            std::string o = std::string("{\"model\":\"") + (sig ? "SigLIP 2 ViT-B/32-256 (webli)" : "openai CLIP ViT-B/32 (quickgelu)") + "\",\"alarm\":\"" + src["alarm"].str + "\",\"logit_scale\":100.0,";
+            if (sig) {
+                const auto& g = src["sigmoid"];
+                std::snprintf(nb, sizeof nb, "%.17g", src["threshold"].num); o += "\"threshold\":" + std::string(nb) + ",\"sigmoid\":{";
+                std::snprintf(nb, sizeof nb, "%.17g", g["scale"].num); o += "\"scale\":" + std::string(nb);
+                std::snprintf(nb, sizeof nb, "%.17g", g["bias"].num); o += ",\"bias\":" + std::string(nb);
+                std::snprintf(nb, sizeof nb, "%.17g", g["weight"].num); o += ",\"weight\":" + std::string(nb) + "},";
+            }
+            o += "\"classes\":[";
             size_t k = 0;
             for (auto& c : src["classes"].arr) {
                 std::vector<std::string> ps; for (auto& p : c.arr[1].arr) ps.push_back(p.str);
-                auto e = clipvit::embed(tw, tk, ps);
+                auto e = sig ? clipvit::siglip_embed(tw, stk, ps) : clipvit::embed(tw, tk, ps);
                 o += (k++ ? ",{" : "{") + std::string("\"name\":\"") + c.arr[0].str + "\",\"emb\":[";
                 char b[32]; for (size_t i = 0; i < e.size(); i++) { std::snprintf(b, sizeof b, "%.7f", e[i]); o += (i ? "," : "") + std::string(b); }
                 o += "]}";

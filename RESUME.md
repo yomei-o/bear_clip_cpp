@@ -23,3 +23,10 @@
 2. 日本の住宅街の熊の写真を増やして評価する（今は 31 枚）。防犯カメラ・夜・赤外線の白黒。
 3. WASM の高速化（タイルを減らす工夫：動いた部分だけ、の精度を確かめる。matmul のブロック化）。
 4. iPhone 実機で未確認（worker 2 個で 97MB×2 を読む）。
+
+## 2026-11-30 SigLIP 2 を標準に（CLIP も選べる）
+- ユーザーの依頼: oshare_cpp を SigLIP 2 にしたあと「熊判定ももっとよくできそう」「どんどん進めて」。結果は README「SigLIP 2 を標準に」。
+- ビルド機 `C:\prog\bearclip`: `s2_{val,video,news}_ms.json` と `*_feats.npz`（SigLIP 2 のタイル特徴）、`compare_views.npz`（方法ごとの view の点数）、
+  `model\s2_train.feats`、`model\head_siglip*.json`、`sheet_*.jpg`（鳴ったタイルの一覧）。SigLIP 2 の重みは `C:\prog\oshare\models\siglip\` を共用。
+- 落とし穴: シグモイドの確率は小さい（しきい値 0.006 前後）。確率の平均で層と混ぜると層に埋もれるので、対数オッズで足す。
+- 次の一手（候補）: 森の熊が 98% → 90% に下がった分を見る（熊以外の動物の誤報とのかね合い）。日本の住宅街の熊の写真を増やす。

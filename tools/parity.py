@@ -23,7 +23,7 @@ for i, fn in enumerate(imgs):
     for b, line in zip(vs, out):
         fc = np.array([float(v) for v in line.split()])
         x0, y0, x1, y1 = b
-        fp = clipvit.encode_image(w, clipvit.preprocess(rgb[y0:y1, x0:x1], mode="pad"))
+        fp = clipvit.encode_image(w, clipvit.preprocess_for(w, rgb[y0:y1, x0:x1], "pad"))
         c = float(fc @ fp / np.linalg.norm(fc) / np.linalg.norm(fp))
         ds = abs(bear.score(mc, bear.normalize(fc))[2] - bear.score(mp, bear.normalize(fp))[2])
         worst_cos = min(worst_cos, c); worst_ds = max(worst_ds, ds)

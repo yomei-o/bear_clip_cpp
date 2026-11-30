@@ -79,6 +79,17 @@ public:
         return lower_(out);
     }
 
+    // open_clip の basic_clean: ftfy（一部）→ html.unescape ×2 → 前後の空白を落とす（SigLIP 2 の掃除の前半）
+    tok::u32string basic_clean(const std::string& text) const {
+        tok::u32string t = unescape_(unescape_(ftfy_lite_(tok::decode_utf8(text))));
+        size_t a = 0, b = t.size();
+        while (a < b && py_space(t[a])) a++;
+        while (b > a && py_space(t[b - 1])) b--;
+        return tok::u32string(t.begin() + a, t.begin() + b);
+    }
+    // Python の str.lower
+    static tok::u32string py_lower(const tok::u32string& s) { return lower_(s); }
+
     // Python の str.isspace（White_Space に U+001C〜001F を足したもの）
     static bool py_space(uint32_t c) { return tok::is_white_space(c) || (c >= 0x1C && c <= 0x1F); }
 

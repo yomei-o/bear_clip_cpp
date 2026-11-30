@@ -1,5 +1,5 @@
-"""clipvit: CLIP ViT-B/32 の画像側を numpy だけで動かす参照実装（C++ 版 cpp/clipvit.hpp と同じ計算）。
-oshare_cpp の oshare.py から取り出した共通部分。"""
+"""clipvit: CLIP ViT-B/32 と SigLIP 2 ViT-B/32-256 の画像側を numpy だけで動かす参照実装（C++ 版 cpp/clipvit.hpp と同じ計算）。
+oshare_cpp の oshare.py から取り出した共通部分。どちらのモデルかは重みの名前で見分ける（SigLIP 2 は pos_embed がある）。"""
 import struct, json, numpy as np
 
 MEAN = np.array([0.48145466, 0.4578275, 0.40821073], np.float32)
@@ -67,33 +67,81 @@ def pil_bicubic(img, w, h):
     if img.shape[0] != h: img = _resample_axis(img, h, 0)
     return img
 
-def pad_square(rgb):
-    """長辺に合わせて正方形にする。余白は CLIP の平均色（uint8 に丸めた値）"""
+SIG_MEAN = np.array([0.5, 0.5, 0.5], np.float32); SIG_STD = np.array([0.5, 0.5, 0.5], np.float32)
+
+def is_siglip(w): return "pos_embed" in w
+
+def spec(w):
+    """モデルごとの入力: (大きさ, 平均, 標準偏差)"""
+    return (256, SIG_MEAN, SIG_STD) if is_siglip(w) else (224, MEAN, STD)
+
+def pad_square(rgb, mean=MEAN):
+    """長辺に合わせて正方形にする。余白はモデルの平均色（uint8 に丸めた値）"""
     H, W = rgb.shape[:2]; n = max(H, W)
-    out = np.empty((n, n, 3), np.uint8); out[:] = np.round(MEAN * 255).astype(np.uint8)
+    out = np.empty((n, n, 3), np.uint8); out[:] = np.round(mean * 255).astype(np.uint8)
     y = (n - H) // 2; x = (n - W) // 2
     out[y:y + H, x:x + W] = rgb
     return out
 
-def preprocess(rgb, size=224, mode="crop"):
+def preprocess(rgb, size=224, mode="crop", mean=MEAN, std=STD):
     """rgb: uint8 (H,W,3)。mode=pad なら先に正方形へ余白を足す。
     短辺を size に bicubic、中央切り抜き、正規化 → (3,size,size) float32"""
-    if mode == "pad": rgb = pad_square(rgb)
+    if mode == "pad": rgb = pad_square(rgb, mean)
     H, W = rgb.shape[:2]
     if W <= H: nw, nh = size, int(size * H / W)
     else: nh, nw = size, int(size * W / H)
     r = pil_bicubic(rgb, nw, nh)
     top = int(round((nh - size) / 2.0)); left = int(round((nw - size) / 2.0))
     r = r[top:top + size, left:left + size]
-    x = (r.astype(np.float32) / 255.0 - MEAN) / STD
+    x = (r.astype(np.float32) / 255.0 - mean) / std
     return x.transpose(2, 0, 1).copy()
+
+def preprocess_for(w, rgb, mode="pad"):
+    """重みのモデルに合わせた前処理"""
+    size, mean, std = spec(w)
+    return preprocess(rgb, size, mode, mean, std)
 
 def _ln(x, g, b, eps=1e-5):
     m = x.mean(-1, keepdims=True); v = ((x - m) ** 2).mean(-1, keepdims=True)
     return (x - m) / np.sqrt(v + eps) * g + b
 
+def _attn(q, k, v, Hh):
+    """q: (M,D), k,v: (N,D) → (M,D)。頭ごとに softmax(q·k/√d)·v"""
+    M, D = q.shape; N = k.shape[0]; hd = D // Hh
+    q = q.reshape(M, Hh, hd).transpose(1, 0, 2); k = k.reshape(N, Hh, hd).transpose(1, 0, 2); v = v.reshape(N, Hh, hd).transpose(1, 0, 2)
+    a = (q @ k.transpose(0, 2, 1)) / np.sqrt(hd)
+    a = np.exp(a - a.max(-1, keepdims=True)); a /= a.sum(-1, keepdims=True)
+    return (a @ v).transpose(1, 0, 2).reshape(M, D)
+
+def _gelu_tanh(x): return 0.5 * x * (1.0 + np.tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)))
+
+def encode_siglip(w, x):
+    """SigLIP 2 ViT-B/32-256。x: (3,256,256) → 正規化前の 768 次元特徴（timm の VisionTransformer＋MAP と同じ）"""
+    P = 32; G = x.shape[1] // P; D = 768; Hh = 12; E = 1e-6
+    patches = x.reshape(3, G, P, G, P).transpose(1, 3, 0, 2, 4).reshape(G * G, -1)
+    t = patches @ w["patch_embed.proj.weight"].T + w["patch_embed.proj.bias"] + w["pos_embed"]
+    for i in range(12):
+        p = "blocks.%d." % i
+        h = _ln(t, w[p + "norm1.weight"], w[p + "norm1.bias"], E)
+        qkv = h @ w[p + "attn.qkv.weight"].T + w[p + "attn.qkv.bias"]
+        o = _attn(qkv[:, :D], qkv[:, D:2 * D], qkv[:, 2 * D:], Hh)
+        t = t + o @ w[p + "attn.proj.weight"].T + w[p + "attn.proj.bias"]
+        h = _ln(t, w[p + "norm2.weight"], w[p + "norm2.bias"], E)
+        h = _gelu_tanh(h @ w[p + "mlp.fc1.weight"].T + w[p + "mlp.fc1.bias"])
+        t = t + h @ w[p + "mlp.fc2.weight"].T + w[p + "mlp.fc2.bias"]
+    t = _ln(t, w["norm.weight"], w["norm.bias"], E)
+    # 注意プーリング（MAP）: 学習済みの 1 個の問い合わせ（latent）で全パッチを見る
+    a = "attn_pool."
+    q = w[a + "latent"] @ w[a + "q.weight"].T + w[a + "q.bias"]
+    kv = t @ w[a + "kv.weight"].T + w[a + "kv.bias"]
+    o = _attn(q, kv[:, :D], kv[:, D:], Hh) @ w[a + "proj.weight"].T + w[a + "proj.bias"]
+    h = _gelu_tanh(_ln(o, w[a + "norm.weight"], w[a + "norm.bias"], E) @ w[a + "mlp.fc1.weight"].T + w[a + "mlp.fc1.bias"])
+    o = o + h @ w[a + "mlp.fc2.weight"].T + w[a + "mlp.fc2.bias"]
+    return o[0].astype(np.float32)
+
 def encode_image(w, x):
-    """x: (3,224,224) → 正規化前の 512 次元特徴"""
+    """x: preprocess の出力 → 正規化前の特徴（CLIP は 512 次元、SigLIP 2 は 768 次元）"""
+    if is_siglip(w): return encode_siglip(w, x)
     P = 32; G = 224 // P; D = 768; Hh = 12
     cw = w["conv1.weight"].reshape(D, -1)                      # (768, 3*32*32)
     patches = x.reshape(3, G, P, G, P).transpose(1, 3, 0, 2, 4).reshape(G * G, -1)

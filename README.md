@@ -1,4 +1,4 @@
-# bear_clip_cpp — 町の熊チェッカー（CLIP、C++ / WebAssembly / Python）
+# bear_clip_cpp — 町の熊チェッカー（SigLIP 2 / CLIP、C++ / WebAssembly / Python）
 
 防犯カメラの映像や写真に熊が写っているかを、CLIP で探します。
 前回の YOLO の検出器 [bear_det_cpp](https://github.com/yomei-o/bear_det_cpp) が
@@ -6,6 +6,7 @@
 
 **デモ**: https://yomei-o.github.io/bear_clip_cpp/
 （写真・動画・カメラ。パブリックドメインの玄関カメラと図書館の映像入り。すべてブラウザの中で計算します）
+2026-11-30 から標準のモデルは **SigLIP 2 ViT-B/32-256**。画面の「AI モデル」で CLIP に切り替えられます（下の「SigLIP 2 を標準に」）。
 
 > **研究・お試し用です。** 熊がいても鳴らないことも、熊がいなくても鳴ることもあります。
 > 人の安全にかかわる判断（避難・通報など）には使わないでください。
@@ -54,6 +55,58 @@ CLIP のエンジン（`cpp/clipvit.hpp`, `python/clipvit.py`）とテキスト�
 評価用に、ユーザーが集めた日本のニュース映像の画像 31 枚（住宅街・道路・川・庭の熊、防犯カメラ・ドラレコ）を使いました。
 著作権は各報道機関にあるので、このリポには入れていません。学習にも使っていません。
 （最初にニュース記事から機械的に画像を集めましたが、熊が写っていたのは 1 割ほどで、使いませんでした。）
+
+## 2026-11-30 SigLIP 2 を標準に（CLIP も選べる）
+
+[oshare_cpp](https://github.com/yomei-o/oshare_cpp) で C++ / numpy に移した SigLIP 2 ViT-B/32-256（画像側・言葉側とも torch と一致）を使い、
+同じ素材・同じタイル・同じ数え方で CLIP と比べた（`tools/siglip_compare.py`, `tools/logit_combos.py`。特徴は open_clip で計算）。
+しきい値は方法ごとに「町の画像（COCO）の誤報が 3%」にそろえた。検証用画像は同じカメラが分かれない 5 分割 CV。
+
+| 方法（町の誤報 3%） | 玄関の熊 | 図書館の熊 | iNat の熊 | 森の熊 | 黒い車（誤報） | 首都高の夜（誤報） | 森の熊以外（誤報） |
+|---|---|---|---|---|---|---|---|
+| CLIP 言葉10＋層の平均（今まで） | 60.2% | 49.9% | 94.6% | 98.4% | 0.0% | 0.0% | 46.4% |
+| SigLIP 2 層だけ | 56.7% | 43.6% | 96.9% | 85.2% | 0.0% | 0.0% | 12.7% |
+| SigLIP 2 言葉10（softmax）＋層の平均 | 58.5% | 74.8% | 92.5% | 95.3% | 1.0% | 0.7% | 46.1% |
+| SigLIP 2 「熊」だけのシグモイド（日本語入り） | 70.9% | 85.8% | 88.7% | 96.8% | 5.4% | 2.7% | 76.3% |
+| **SigLIP 2 シグモイド（日本語入り）×0.25 ＋ 層（対数オッズ）← 採用** | **73.6%** | **62.2%** | **96.9%** | 90.3% | 0.6% | 0.7% | **23.7%** |
+| 同 ×0.5 | 80.3% | 75.7% | 95.9% | 93.7% | 2.7% | 1.3% | 38.9% |
+
+わかったこと:
+1. **シグモイドの「熊か？」は、防犯カメラの熊をいちばんよく拾う**（玄関 71%、図書館 86%）。ほかの言葉と確率を取り合わないので、暗い・小さい熊でも「熊らしさ」がそのまま出る。
+   ただし森の動物や黒い車にも反応する。
+2. シグモイドの確率はとても小さい（しきい値 0.006 あたり）ので、層と**平均すると層に埋もれる**。対数オッズで足すと形が効く（`bear.hpp` の `combine`）。
+3. 言葉の重みを 0.25 にすると、CLIP より玄関・図書館・森の誤報のどれもよくなり、黒い車の誤報は 0.6%（516 コマ中 3 コマ相当）。森の熊は 98% → 90% に下がる。
+4. 「熊」の言葉に日本語（「クマの写真」「防犯カメラに映ったクマ」など）を足すと、防犯カメラの熊が少し増える。
+5. 重みと言葉は 12 通りから選んだので、表の数字は少し楽観的。動画 2 本とニュースは学習に使っていない。
+
+C++ 版（int8）で動画を全コマ判定し直した結果（`bear_cli frames`、6 コマおき、`tools/scores_sheet.py`）:
+
+| | CLIP（しきい値 0.7） | SigLIP 2（0.633） |
+|---|---|---|
+| 玄関カメラ：熊のコマで鳴った | 40 / 67（59.7%） | **48 / 67（71.6%）** |
+| 玄関カメラ：熊のいないコマ（黒い車など）で鳴った | 0 / 86 | 0 / 86 |
+| 図書館：熊のコマで鳴った | 78 / 153（51.0%） | **95 / 153（62.1%）** |
+
+鳴ったタイルを一覧画像で確かめ、SigLIP 2 も全部熊を含む位置だった。
+
+| C++ と Python の一致（SigLIP 2） | 結果 |
+|---|---|
+| 学習（同じ 89,448 タイル、768 次元、3000 回） | 重みの差 1.2e-15、平均ベクトルは完全一致 |
+| 言葉のベクトル（10 種類、日本語入り） | 差 3e-7 |
+| 推論（同じ画素の 2 枚 × 27 タイル） | 特徴の cos ≥ 0.99999992、点数の差 ≤ 5.2e-6 |
+
+ブラウザでは 1 タイルあたり CLIP の 1.3 倍ほどかかる（27 タイルで CLIP 8 秒、SigLIP 2 11 秒、worker 3 個）。
+
+```sh
+# SigLIP 2 の重みは oshare_cpp と同じ（docs/model/s0.bin + s1.bin を連結）。言葉側の重みと tokenizer.json は oshare_cpp の tools/export_siglip_text.py で作る
+build/Release/bear_cli detect models/siglip2_b32_int8.bin model/head_siglip.json photo.jpg
+python python/bear.py detect models/siglip2_b32_int8.bin model/head_siglip.json photo.jpg
+# 作り直し
+BEAR_SCALES=0.667,0.4 python tools/clip_bear.py s2_val_ms.json ViT-B-32-SigLIP2-256 webli <dataset2/val/images>
+python tools/export_train.py s2_val_ms.json <dataset2/val/labels> s2_train.feats
+bear_cli text siglip2_text_f32.bin siglip2_tokenizer.json model/html5_entities.txt model/text_src_siglip.json model/text_siglip.json
+bear_cli train s2_train.feats model/text_siglip.json model/head_siglip.json
+```
 
 ## 速さ
 
@@ -106,6 +159,8 @@ python python/bear.py text clip_text_int8.bin model/clip_merges.txt model/text_s
 
 - コード: MIT
 - CLIP の重み: OpenAI CLIP（MIT）
+- SigLIP 2 の重み: Google（Apache 2.0、big_vision。open_clip / timm 経由）。トークナイザの tokenizer.json はリポに入れていない
+- tokenizers_cpp（`cpp/third_party/tokenizers.hpp` ほか）: MIT。nlohmann/json: MIT
 - 学習した層（`model/head.json`）: 学習データの画像は入っていません（512 次元の平均と 513×2 の重みだけ）
 - サンプル映像: Wikimedia Commons のパブリックドメイン
   - 玄関カメラ: [Surveillance camera captures bear in Franklin County…](https://commons.wikimedia.org/wiki/File:Surveillance_camera_captures_bear_in_Franklin_County_for_first_time_in_nearly_20_years.webm)（PD-CCTV）

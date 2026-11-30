@@ -1,9 +1,14 @@
-// bear.hpp — CLIP（clipvit.hpp）で写真の中の熊を探す。python/bear.py と同じ計算をする。
+// bear.hpp — CLIP / SigLIP 2（clipvit.hpp。どちらかは重みで見分ける）で写真の中の熊を探す。python/bear.py と同じ計算をする。
 //   1. 画面全体と、短辺の 2/3・0.4 倍の正方形タイルに切る（views）
-//   2. それぞれを CLIP に通し、2 つの点数を出す
-//      ・言葉だけ（ゼロショット）: 「熊・車・人・犬…何もない」10 種類の言葉との softmax の「熊」
+//   2. それぞれを画像の AI に通し、2 つの点数を出す
+//      ・言葉だけ（ゼロショット）:
+//          CLIP    … 「熊・車・人・犬…何もない」10 種類の言葉との softmax の「熊」
+//          SigLIP 2 … 「熊」の言葉だけとのシグモイド σ(scale·cos + bias)（ほかの言葉と確率を取り合わない）
 //      ・学習した層: タイルごとの「熊／熊以外」の線形 softmax
-//   3. 2 つの平均がしきい値以上のタイルがあれば警報（比較実験で住宅街向けに一番釣り合いが良かった組み合わせ）
+//   3. 2 つを組み合わせ、しきい値以上のタイルがあれば警報
+//          CLIP    … 平均（combine = "mean"）
+//          SigLIP 2 … 対数オッズの重みつき和 σ(w·logit(言葉) + logit(層))（combine = "logit"）
+//      どちらも比較実験（tools/siglip_compare.py, logit_combos.py）で住宅街向けに一番釣り合いが良かった組み合わせ
 #pragma once
 #include "clipvit.hpp"
 #include <cstdio>
@@ -45,6 +50,8 @@ inline clipvit::Image crop(const clipvit::Image& im, const Box& b) {
 struct Model {
     // 言葉
     std::vector<std::string> names; std::vector<std::vector<double>> text; double logit = 100; int alarm = 0;
+    // SigLIP 2: 言葉はシグモイド、組み合わせは対数オッズ（sigmoid=false なら CLIP と同じ softmax と平均）
+    bool sigmoid = false; double sig_scale = 0, sig_bias = 0, zs_weight = 0.5;
     // 学習した層: z = ((f - mean) * XS)・W[:D] + W[D]、W は (D+1)×2
     std::vector<double> mean, W; int D = 512;
     double threshold = 0.7; std::vector<double> scales{0.667, 0.4};
@@ -60,27 +67,35 @@ struct Score { double zs, probe, s; };
 // x: 正規化済みの特徴
 inline Score score(const Model& m, const std::vector<double>& x) {
     Score r{};
+    double zl = 0;   // 言葉の点数の対数オッズ（SigLIP 2）
     {   // 言葉
-        std::vector<double> lg(m.text.size()); double mx = -1e300;
+        std::vector<double> cs(m.text.size()), lg(m.text.size()); double mx = -1e300;
         for (size_t c = 0; c < m.text.size(); c++) {
             double s = 0; for (int i = 0; i < m.D; i++) s += x[i] * m.text[c][i];
-            lg[c] = m.logit * s; mx = std::max(mx, lg[c]);
+            cs[c] = s; lg[c] = m.logit * s; mx = std::max(mx, lg[c]);
         }
-        double sum = 0; for (auto& v : lg) { v = std::exp(v - mx); sum += v; }
-        r.zs = lg[m.alarm] / sum;
+        if (m.sigmoid) {
+            zl = m.sig_scale * cs[m.alarm] + m.sig_bias;
+            r.zs = 1.0 / (1.0 + std::exp(-zl));
+        } else {
+            double sum = 0; for (auto& v : lg) { v = std::exp(v - mx); sum += v; }
+            r.zs = lg[m.alarm] / sum;
+        }
     }
+    double pl;       // 層の対数オッズ z1 - z0
     {   // 学習した層
         double z0 = m.W[(size_t)m.D * 2], z1 = m.W[(size_t)m.D * 2 + 1];
         for (int i = 0; i < m.D; i++) { double xc = (x[i] - m.mean[i]) * XS; z0 += xc * m.W[(size_t)i * 2]; z1 += xc * m.W[(size_t)i * 2 + 1]; }
         double mx = std::max(z0, z1); double e0 = std::exp(z0 - mx), e1 = std::exp(z1 - mx);
-        r.probe = e1 / (e0 + e1);
+        r.probe = e1 / (e0 + e1); pl = z1 - z0;
     }
-    r.s = (r.zs + r.probe) / 2;
+    if (m.sigmoid) r.s = 1.0 / (1.0 + std::exp(-(m.zs_weight * zl + pl)));
+    else r.s = (r.zs + r.probe) / 2;
     return r;
 }
 
 inline Score score_box(const clipvit::Weights& w, const Model& m, const clipvit::Image& im, const Box& b) {
-    return score(m, normalize(clipvit::encode_image(w, clipvit::preprocess(crop(im, b), true))));
+    return score(m, normalize(clipvit::encode_image(w, clipvit::preprocess_for(w, crop(im, b), true))));
 }
 
 // ---- 学習: 熊あり／なしの重みの合計がそれぞれ 0.5 になるよう重みをつけた 2 クラス softmax、全データの勾配降下（double）
@@ -120,9 +135,17 @@ inline void train(Model& m, const std::vector<float>& Xn, const std::vector<int>
 // ---- head.json（言葉のベクトル・層・しきい値・タイルの大きさ）
 inline std::vector<double> vec_(const clipvit::Json& a) { std::vector<double> v; for (auto& x : a.arr) v.push_back(x.num); return v; }
 
-inline void load_text(Model& m, const std::string& text) {   // tools/make_text.py の出力
+// SigLIP 2 の項目（"sigmoid": {"scale", "bias", "weight"}）があれば読む
+inline bool has_(const clipvit::Json& j, const char* k) { for (auto& kv : j.obj) if (kv.first == k) return true; return false; }
+inline void load_sigmoid_(Model& m, const clipvit::Json& j) {
+    m.sigmoid = has_(j, "sigmoid");
+    if (m.sigmoid) { const auto& g = j["sigmoid"]; m.sig_scale = g["scale"].num; m.sig_bias = g["bias"].num; m.zs_weight = g["weight"].num; }
+}
+
+inline void load_text(Model& m, const std::string& text) {   // tools/make_text.py / bear_cli text の出力
     clipvit::Json j = clipvit::Json::parse(text);
-    m.logit = j["logit_scale"].num; m.names.clear(); m.text.clear();
+    m.logit = j["logit_scale"].num; m.names.clear(); m.text.clear(); load_sigmoid_(m, j);
+    if (has_(j, "threshold")) m.threshold = j["threshold"].num;
     const std::string alarm = j["alarm"].str;
     for (auto& c : j["classes"].arr) {
         if (c["name"].str == alarm) m.alarm = (int)m.names.size();
@@ -133,7 +156,7 @@ inline void load_text(Model& m, const std::string& text) {   // tools/make_text.
 inline Model load_model(const std::string& text) {
     clipvit::Json j = clipvit::Json::parse(text);
     Model m; m.D = (int)j["dim"].num; m.logit = j["logit_scale"].num; m.threshold = j["threshold"].num;
-    m.scales = vec_(j["scales"]); m.mean = vec_(j["mean"]); m.W = vec_(j["W"]);
+    m.scales = vec_(j["scales"]); m.mean = vec_(j["mean"]); m.W = vec_(j["W"]); load_sigmoid_(m, j);
     const std::string alarm = j["alarm"].str;
     for (auto& c : j["classes"].arr) {
         if (c["name"].str == alarm) m.alarm = (int)m.names.size();
@@ -148,7 +171,9 @@ inline std::string save_model(const Model& m, const std::string& note) {
     auto num = [&](double v) { std::snprintf(b, sizeof b, "%.17g", v); return std::string(b); };
     auto arr = [&](const std::vector<double>& v) { std::string o = "["; for (size_t i = 0; i < v.size(); i++) o += (i ? "," : "") + num(v[i]); return o + "]"; };
     std::string o = "{\"note\":\"" + note + "\",\"dim\":" + std::to_string(m.D) + ",\"logit_scale\":" + num(m.logit) +
-                    ",\"threshold\":" + num(m.threshold) + ",\"scales\":" + arr(m.scales) + ",\"alarm\":\"" + m.names[m.alarm] + "\",\"classes\":[";
+                    ",\"threshold\":" + num(m.threshold) + ",\"scales\":" + arr(m.scales) + ",\"alarm\":\"" + m.names[m.alarm] + "\",";
+    if (m.sigmoid) o += "\"sigmoid\":{\"scale\":" + num(m.sig_scale) + ",\"bias\":" + num(m.sig_bias) + ",\"weight\":" + num(m.zs_weight) + "},";
+    o += "\"classes\":[";
     for (size_t c = 0; c < m.names.size(); c++) o += (c ? "," : "") + std::string("{\"name\":\"") + m.names[c] + "\",\"emb\":" + arr(m.text[c]) + "}";
     return o + "],\"mean\":" + arr(m.mean) + ",\"W\":" + arr(m.W) + "}";
 }
